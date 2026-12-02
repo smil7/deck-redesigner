@@ -16,8 +16,18 @@ from llm import Client
 st.set_page_config(page_title="Deck Redesigner", page_icon="🎨", layout="wide")
 ss = st.session_state
 for k, v in {"spend": 0.0, "deck": None, "deck_id": None, "redesigned": {}, "anchor": None,
-             "suggestions": [], "options": {}}.items():
+             "suggestions": [], "options": {}, "custom_seq": 0}.items():
     ss.setdefault(k, v)
+
+
+def remove_suggestions(keys=None):
+    """Drop suggestions (all if keys is None) together with their options and widget state."""
+    keys = {s.key for s in ss.suggestions} if keys is None else set(keys)
+    ss.suggestions = [s for s in ss.suggestions if s.key not in keys]
+    for k in keys:
+        ss.options.pop(k, None)
+        for prefix in ("prompt_", "sel_", "pick_"):
+            ss.pop(prefix + k, None)
 
 # ---------------- sidebar ----------------
 with st.sidebar:
@@ -199,14 +209,17 @@ with tab_images:
                               placeholder="e.g. a clean flowchart of the 4 steps, in the style of my "
                                           "inspiration image")
         if b.button("Add to the list", disabled=not cprompt.strip()):
-            n_custom = sum(1 for s in ss.suggestions if "-custom" in s.key)
-            key = f"{target_img.id if target_img else f's{cs}-new'}-custom{n_custom}"
+            ss.custom_seq += 1  # never reuse a key, even after items are removed
+            key = f"{target_img.id if target_img else f's{cs}-new'}-custom{ss.custom_seq}"
             ss.suggestions.append(improve.Suggestion(key, cs, target_img, "Your request", cprompt.strip()))
             st.rerun()
 
     if ss.suggestions:
-        st.write(f"**{len(ss.suggestions)} suggestions.** Edit the prompts, untick what you don't want, "
-                 "then generate options.")
+        h1, h2 = st.columns([4, 1])
+        h1.write(f"**{len(ss.suggestions)} items.** Edit the prompts, untick what you don't want, "
+                 "then generate options. Remove items you're done with to keep the list tidy.")
+        h2.button("🗑️ Clear list", on_click=remove_suggestions, width="stretch",
+                  help="Removes every item and its generated options.")
         for sug in ss.suggestions:
             with st.container(border=True):
                 left, right = st.columns([1, 2])
@@ -219,7 +232,11 @@ with tab_images:
                                width="stretch")
                 right.markdown(f"**Slide {sug.slide + 1}** - {sug.issue}")
                 right.text_area("Image prompt", sug.prompt, key=f"prompt_{sug.key}", height=110)
-                right.checkbox("Generate options for this", True, key=f"sel_{sug.key}")
+                r1, r2 = right.columns([3, 1])
+                r1.checkbox("Generate options for this", True, key=f"sel_{sug.key}")
+                r2.button("🗑️ Remove", key=f"del_{sug.key}", on_click=remove_suggestions,
+                          args=([sug.key],), width="stretch",
+                          help="Remove this item and its generated options from the list.")
                 opts = ss.options.get(sug.key, [])
                 if opts:
                     cols = st.columns(len(opts))
