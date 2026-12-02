@@ -67,6 +67,23 @@ def replace_in_pptx(src: bytes, replacements: list[tuple[SlideImage, bytes]]) ->
     return buf.getvalue()
 
 
+def replace_slides_in_pptx(src: bytes, slides: dict[int, bytes]) -> bytes:
+    """Keep the original PPTX, but turn the given slides (pptx index -> image) into full-bleed image slides.
+    Other slides stay fully editable; speaker notes of replaced slides are kept."""
+    prs = Presentation(io.BytesIO(src))
+    sw, sh_ = prs.slide_width, prs.slide_height
+    for sidx, img in slides.items():
+        slide = prs.slides[sidx]
+        for shape in list(slide.shapes):
+            el = shape._element
+            el.getparent().remove(el)
+        data = cover_crop(img, sw, sh_, "JPEG")
+        slide.shapes.add_picture(io.BytesIO(data), 0, 0, sw, sh_)
+    buf = io.BytesIO()
+    prs.save(buf)
+    return buf.getvalue()
+
+
 def replace_in_pdf(src_pdf: bytes, replacements: list[tuple[SlideImage, bytes]]) -> bytes:
     doc = fitz.open(stream=src_pdf, filetype="pdf")
     for im, new in replacements:

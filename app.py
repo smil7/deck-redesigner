@@ -86,6 +86,8 @@ if uploaded:
                 st.stop()
         ss.deck_id = deck_id
         ss.redesigned, ss.anchor, ss.suggestions, ss.options = {}, None, [], {}
+        for k in ("rd_slides", "brief", "rd_batch"):  # slide picks from the previous deck don't apply
+            ss.pop(k, None)
 
 deck = ss.deck if uploaded else None
 if not deck:
@@ -114,69 +116,122 @@ with st.expander("🎯 Inspiration images (optional): the model will make someth
 if refs:
     st.caption(f"🎯 Using {len(refs)} inspiration image(s).")
 
-tab_redesign, tab_images = st.tabs(["✨ Redesign the whole deck", "🖼️ Improve images"])
+tab_redesign, tab_images = st.tabs(["✨ Redesign slides", "🖼️ Improve images"])
+
+MATCH, NEW_LOOK = "Match the rest of the deck", "New look from my prompt"
+
+
+def other_slides(exclude: set) -> list:
+    """(index, current image) of every slide not in exclude; uses the redesigned version if there is one."""
+    return [(j, ss.redesigned.get(j) or s.render) for j, s in enumerate(deck.slides) if j not in exclude]
+
+
+def discard(i: int):
+    ss.redesigned.pop(i, None)
+
 
 # ---------------- use case 1: redesign ----------------
 with tab_redesign:
     prompt = st.text_area(
-        "How should the deck look?",
+        "How should the slides look?",
         "Redesign this presentation with a modern, cohesive and professional look. "
         "Use clear visual hierarchy, a tasteful colour palette and relevant icons or illustrations.",
         key="rd_prompt")
+    all_slides = list(range(1, n_slides + 1))
     c1, c2 = st.columns([3, 2])
-    selected = c1.multiselect("Slides to redesign", list(range(1, n_slides + 1)),
-                              default=list(range(1, n_slides + 1)))
-    use_anchor = c2.checkbox("Do the first slide first and use it as the style reference", True,
-                             help="Slower, but the slides look much more consistent.")
-    st.caption(f"This will make {len(selected)} image calls and 1 analysis call.")
+    selected = c1.multiselect("Slides to redesign", all_slides, default=all_slides, key="rd_slides",
+                              help="Pick one or a few slides to redesign only those.")
+    partial = 0 < len(selected) < n_slides
+    look = c2.radio("Style", [MATCH, NEW_LOOK], index=0 if partial else 1, key=f"rd_look_{partial}",
+                    disabled=not partial,
+                    help="Match: the new slides copy the design of the slides you are NOT redesigning. "
+                         "New look: a fresh style from your prompt.")
+    match = partial and look == MATCH
+    use_anchor = False
+    if match:
+        st.caption(f"Slides {', '.join(map(str, sorted(selected)))} will be redesigned to match the other "
+                   f"{n_slides - len(selected)} slides (their current version, redesigned or original). "
+                   f"Your prompt still applies, e.g. *\"make the chart clearer\"*.")
+    elif len(selected) > 1:
+        use_anchor = st.checkbox("Do the first slide first and use it as the style reference", True,
+                                 help="Slower, but the slides look much more consistent.")
+    st.caption(f"This will make {len(selected)} image call(s) and 1 analysis call.")
 
     if st.button("Redesign", type="primary", disabled=not selected):
         c = client()
-        with st.spinner("Writing a style guide for the deck..."):
-            brief, cost = redesign.style_brief(c, deck, prompt, refs, ref_note)
-            ss.spend += cost
-            ss.brief = brief
-        idxs = [i - 1 for i in selected]
+        idxs = [i - 1 for i in sorted(selected)]
         ss.anchor = None
-        if use_anchor:
-            first = idxs.pop(0)
-            res = run_parallel({first: lambda: redesign.redesign_slide(
-                c, deck, first, ss.brief, prompt, None, refs, ref_note)},
-                               "Designing the first slide")
+        if match:
+            others = other_slides(set(idxs))
+            with st.spinner("Studying the design of the other slides..."):
+                brief, cost = redesign.match_brief(c, others, prompt, refs, ref_note)
+                ss.spend += cost
+                ss.brief = brief
+            res = run_parallel({i: (lambda i=i: redesign.redesign_slide(
+                                    c, deck, i, brief, prompt, None, refs, ref_note,
+                                    redesign.nearest_others(i, others)))
+                                for i in idxs}, "Redesigning slides")
             ss.redesigned.update(res)
-            ss.anchor = res.get(first)
-        res = run_parallel({i: (lambda i=i: redesign.redesign_slide(
-                                c, deck, i, ss.brief, prompt, ss.anchor, refs, ref_note))
-                            for i in idxs}, "Redesigning slides")
-        ss.redesigned.update(res)
+        else:
+            with st.spinner("Writing a style guide for the deck..."):
+                brief, cost = redesign.style_brief(c, deck, prompt, refs, ref_note)
+                ss.spend += cost
+                ss.brief = brief
+            if use_anchor:
+                first = idxs.pop(0)
+                res = run_parallel({first: lambda: redesign.redesign_slide(
+                    c, deck, first, brief, prompt, None, refs, ref_note)}, "Designing the first slide")
+                ss.redesigned.update(res)
+                ss.anchor = res.get(first)
+            anchor = ss.anchor  # worker threads can't read st.session_state
+            res = run_parallel({i: (lambda i=i: redesign.redesign_slide(
+                                    c, deck, i, brief, prompt, anchor, refs, ref_note))
+                                for i in idxs}, "Redesigning slides")
+            ss.redesigned.update(res)
+        ss.rd_batch = {"match": match, "slides": set(i - 1 for i in selected)}
 
     if "brief" in ss:
         st.text_area("Style guide (edit it, then regenerate single slides below)", key="brief", height=140)
 
     if ss.redesigned:
         pages = [ss.redesigned.get(i) or s.render for i, s in enumerate(deck.slides)]
-        d1, d2, d3 = st.columns(3)
-        d1.download_button("⬇️ PDF", export.images_to_pdf(pages, deck.page_w, deck.page_h),
-                           f"{stem}-redesigned.pdf", "application/pdf")
-        d2.download_button("⬇️ PowerPoint (image slides)",
-                           export.images_to_pptx(pages, deck.page_w, deck.page_h),
-                           f"{stem}-redesigned.pptx")
-        d3.download_button("⬇️ Slide images (ZIP)",
-                           export.zip_files({f"slide-{i + 1:02d}.png": img
-                                             for i, img in sorted(ss.redesigned.items())}),
-                           f"{stem}-slides.zip", "application/zip")
+        cols = st.columns(4 if deck.kind == "pptx" else 3)
+        cols[0].download_button("⬇️ PDF", export.images_to_pdf(pages, deck.page_w, deck.page_h),
+                                f"{stem}-redesigned.pdf", "application/pdf", width="stretch")
+        cols[1].download_button("⬇️ PPTX (all image slides)",
+                                export.images_to_pptx(pages, deck.page_w, deck.page_h),
+                                f"{stem}-redesigned.pptx", width="stretch")
+        cols[2].download_button("⬇️ Redesigned slides (ZIP)",
+                                export.zip_files({f"slide-{i + 1:02d}.png": img
+                                                  for i, img in sorted(ss.redesigned.items())}),
+                                f"{stem}-slides.zip", "application/zip", width="stretch")
+        if deck.kind == "pptx":
+            swap = {deck.slides[i].pptx_index: img for i, img in ss.redesigned.items()
+                    if deck.slides[i].pptx_index is not None}
+            cols[3].download_button("⬇️ Original PPTX, only these slides replaced",
+                                    export.replace_slides_in_pptx(deck.source, swap),
+                                    f"{stem}-updated.pptx", width="stretch",
+                                    help="Every other slide stays exactly as it was, and editable.")
 
+        batch = ss.get("rd_batch", {"match": False, "slides": set()})
         for i in sorted(ss.redesigned):
             st.divider()
             st.subheader(f"Slide {i + 1}")
             a, b = st.columns(2)
             a.image(deck.slides[i].render, caption="Original", width="stretch")
             b.image(ss.redesigned[i], caption="Redesigned", width="stretch")
-            if b.button("🔄 Regenerate this slide", key=f"regen{i}"):
+            r1, r2 = b.columns(2)
+            if r1.button("🔄 Regenerate this slide", key=f"regen{i}", width="stretch"):
+                style_refs = ()
+                if batch["match"]:
+                    style_refs = redesign.nearest_others(i, other_slides(batch["slides"] | {i}))
+                c, brief, anchor = client(), ss.get("brief", ""), ss.anchor  # threads can't read session state
                 res = run_parallel({i: lambda: redesign.redesign_slide(
-                    client(), deck, i, ss.get("brief", ""), prompt, ss.anchor, refs, ref_note)}, f"Slide {i + 1}")
+                    c, deck, i, brief, prompt, anchor, refs, ref_note, style_refs)}, f"Slide {i + 1}")
                 ss.redesigned.update(res)
                 st.rerun()
+            r2.button("🗑️ Discard (keep original)", key=f"discard{i}", on_click=discard, args=(i,),
+                      width="stretch")
 
 # ---------------- use case 2: improve images ----------------
 with tab_images:
@@ -251,8 +306,10 @@ with tab_images:
         st.caption(f"This will make {len(chosen) * n_opts} image calls.")
         if st.button("🎨 Generate options", type="primary", disabled=not chosen):
             c = client()
+            # read edited prompts here: worker threads can't read st.session_state
+            edited = {s.key: ss.get(f"prompt_{s.key}", s.prompt) for s in chosen}
             jobs = {(s.key, k): (lambda s=s: improve.generate_option(
-                        c, deck, s, ss.get(f"prompt_{s.key}", s.prompt), prompt2, refs, ref_note))
+                        c, deck, s, edited[s.key], prompt2, refs, ref_note))
                     for s in chosen for k in range(n_opts)}
             res = run_parallel(jobs, "Generating images")
             for s in chosen:

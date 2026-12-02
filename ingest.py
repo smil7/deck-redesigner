@@ -33,6 +33,7 @@ class Slide:
     render: bytes
     text: str
     images: list = field(default_factory=list)
+    pptx_index: int | None = None  # index of this page's slide in the source PPTX (hidden slides are skipped)
 
 
 @dataclass
@@ -124,7 +125,8 @@ def _to_png(blob: bytes):
         return None  # e.g. EMF/WMF
 
 
-def _pptx_images(data: bytes, page_count: int) -> dict:
+def _pptx_images(data: bytes, page_count: int) -> tuple[dict, list]:
+    """Returns ({page: [SlideImage]}, [pptx slide index for each page])."""
     prs = Presentation(io.BytesIO(data))
     all_idx = list(range(len(prs.slides)))
     visible = [i for i, s in enumerate(prs.slides) if s._element.get("show") != "0"]
@@ -141,7 +143,7 @@ def _pptx_images(data: bytes, page_count: int) -> dict:
                                        sh.width, sh.height, ("pptx", sidx, sh.shape_id)))
         imgs.sort(key=lambda im: -im.frame_w * im.frame_h)
         result[page] = imgs[:MAX_IMAGES_PER_SLIDE]
-    return result
+    return result, order[:page_count]
 
 
 def _pdf_images(page, i: int) -> list:
@@ -173,13 +175,14 @@ def load(name: str, data: bytes) -> Deck:
     kind = "pptx" if name.lower().endswith(".pptx") else "pdf"
     pdf = pptx_to_pdf(data) if kind == "pptx" else data
     doc = fitz.open(stream=pdf, filetype="pdf")
-    pptx_imgs = _pptx_images(data, doc.page_count) if kind == "pptx" else {}
+    pptx_imgs, pptx_order = _pptx_images(data, doc.page_count) if kind == "pptx" else ({}, [])
     slides = []
     for i, page in enumerate(doc):
         zoom = RENDER_WIDTH / page.rect.width
         render = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom)).tobytes("png")
         images = pptx_imgs.get(i, []) if kind == "pptx" else _pdf_images(page, i)
-        slides.append(Slide(i, render, page.get_text().strip(), images))
+        pptx_index = pptx_order[i] if i < len(pptx_order) else None
+        slides.append(Slide(i, render, page.get_text().strip(), images, pptx_index))
     w, h = doc[0].rect.width, doc[0].rect.height
     doc.close()
     return Deck(name, kind, data, pdf, slides, w, h)
